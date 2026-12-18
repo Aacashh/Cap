@@ -43,6 +43,12 @@ pub(super) struct Encoder {
     limit: u32,
 }
 
+/// Starting a worker, fallbacks included, takes no longer than this, so a Stop
+/// during a start that is stuck still ends within the pipeline's stop bound.
+const STARTUP_DEADLINE: Duration = Duration::from_secs(8);
+/// The first launch's share of it, leaving time for the fallbacks.
+const FIRST_LAUNCH: Duration = Duration::from_secs(5);
+
 impl Encoder {
     pub fn start(
         binary: PathBuf,
@@ -57,29 +63,36 @@ impl Encoder {
             .then(|| Frames::create(&config))
             .transpose()?;
         let startup = Instant::now();
-        // The worker starts while the take already records, so one that dies
-        // during its handshake is replaced like a later crash: same transport
-        // first, reported as a rebuild. Only a second failure changes it.
+        let deadline = startup + STARTUP_DEADLINE;
+        let spawn = |config: &Config, frames: Option<&Frames>, most: Duration| {
+            let left = deadline.saturating_duration_since(Instant::now()).min(most);
+            if left.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "encoder startup took too long",
+                ));
+            }
+            Worker::spawn_with_timeout(&binary, config, &tail, frames, left)
+        };
+        // The worker starts while the take already records, so one that fails
+        // to start, or dies in its handshake, is replaced through the
+        // fallbacks below and reported as a rebuild.
         let mut replaced = false;
-        let (worker, stream) = Worker::spawn(&binary, &config, &tail, frames.as_ref())
+        let (worker, stream) = spawn(&config, frames.as_ref(), FIRST_LAUNCH)
             .or_else(|error| {
-                tracing::warn!(%error, "Restarting the recording encoder during startup");
                 replaced = true;
-                Worker::spawn(&binary, &config, &tail, frames.as_ref())
-            })
-            .or_else(|error| {
                 if !config.uses_surfaces() {
                     return Err(error);
                 }
                 tracing::warn!(%error, "Retrying encoder startup with shared video frames");
                 config.use_shared_frames();
                 frames = Some(Frames::create(&config)?);
-                Worker::spawn(&binary, &config, &tail, frames.as_ref())
+                spawn(&config, frames.as_ref(), STARTUP_DEADLINE)
             })
             .or_else(|error| {
                 tracing::warn!(%error, "Retrying encoder startup with software H.264");
                 config.use_software();
-                Worker::spawn(&binary, &config, &tail, frames.as_ref())
+                spawn(&config, frames.as_ref(), STARTUP_DEADLINE)
             })?;
         if stream.codec == "libx264" {
             config.use_software();
