@@ -590,10 +590,27 @@ fn flush_tail(encoder: &mut H264PacketEncoder, packets: &mut Vec<EncodedPacket>)
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
         }
+        let _ = self.child.kill();
+        // A killed worker usually exits at once, but one tearing down its
+        // encoder session can take much longer. Never hold the recording on
+        // that: reap it in the background.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(200) {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pid = self.child.id() as libc::pid_t;
+        let _ = std::thread::Builder::new()
+            .name("encoder-worker-reaper".into())
+            .spawn(move || {
+                let mut status = 0;
+                unsafe { libc::waitpid(pid, &mut status, 0) };
+            });
     }
 }
 

@@ -57,17 +57,13 @@ impl Encoder {
             .then(|| Frames::create(&config))
             .transpose()?;
         let startup = Instant::now();
-        // The worker starts while the take already records, so one that dies
-        // during its handshake is replaced like a later crash: same transport
-        // first, reported as a rebuild. Only a second failure changes it.
+        // The worker starts while the take already records, so one that fails
+        // to start, or dies in its handshake, is replaced through the
+        // fallbacks below and reported as a rebuild.
         let mut replaced = false;
         let (worker, stream) = Worker::spawn(&binary, &config, &tail, frames.as_ref())
             .or_else(|error| {
-                tracing::warn!(%error, "Restarting the recording encoder during startup");
                 replaced = true;
-                Worker::spawn(&binary, &config, &tail, frames.as_ref())
-            })
-            .or_else(|error| {
                 if !config.uses_surfaces() {
                     return Err(error);
                 }
