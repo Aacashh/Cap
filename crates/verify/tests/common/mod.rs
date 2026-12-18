@@ -29,7 +29,12 @@ pub fn init() {
     media::init();
     static LOG: std::sync::Once = std::sync::Once::new();
     LOG.call_once(|| {
-        if let Ok(filter) = std::env::var("CAP_VERIFY_LOG") {
+        if let Ok(filter) = std::env::var("CAP_VERIFY_LOG").or_else(|_| {
+            Ok::<_, ()>(
+                "cap_recording::output_pipeline=info,cap_enc_ffmpeg::video::h264_packet=info"
+                    .to_string(),
+            )
+        }) {
             let _ = tracing_subscriber::fmt()
                 .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
                 .with_writer(std::io::stderr)

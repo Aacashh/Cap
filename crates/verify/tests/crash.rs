@@ -1786,14 +1786,20 @@ fn worker_failure(
             }
         })),
     };
-    let run = rt.block_on(record(
+    let run = match rt.block_on(record(
         &display,
         Arm::Protected,
         SECONDS,
         step,
         Some(&truth),
         live,
-    ))?;
+    )) {
+        Ok(run) => run,
+        Err(error) => {
+            diag_dump(me);
+            return Err(error);
+        }
+    };
     let observed = observed.lock().unwrap();
     for &(index, kind, pid) in observed.iter() {
         case.note(format!("{sig} {kind:?} {pid} after frame {index}"));
@@ -2023,6 +2029,8 @@ fn crash_safety() {
         return;
     }
     common::init();
+    // Diagnostic branch only: worker-first-packet alone.
+    unsafe { std::env::set_var("CAP_VERIFY_CASE", "crash/worker-first-packet/oop") };
     if cfg!(target_os = "macos") && std::env::var_os("CAP_MUXER_BIN").is_none() {
         // Built next to the test binary by `cargo build -p cap-muxer`.
         if let Some(bin) = std::env::current_exe()
@@ -2174,6 +2182,11 @@ fn crash_safety() {
                 &[(15, Encoder), (90, Writer), (195, Encoder)],
             ),
             ("crash/worker-last-writer/oop", "KILL", 1, &[(239, Writer)]),
+            ("crash/worker-first-packet/oop", "KILL", 1, &[(0, Encoder)]),
+            ("crash/worker-first-packet/oop", "KILL", 1, &[(0, Encoder)]),
+            ("crash/worker-first-packet/oop", "KILL", 1, &[(0, Encoder)]),
+            ("crash/worker-first-packet/oop", "KILL", 1, &[(0, Encoder)]),
+            ("crash/worker-first-packet/oop", "KILL", 1, &[(0, Encoder)]),
             ("crash/worker-first-packet/oop", "KILL", 1, &[(0, Encoder)]),
         ] {
             // Off macOS only the writer runs out of process.
@@ -2502,5 +2515,29 @@ fn timed_fragment_span_still_rejects_a_delayed_flush() {
         let mut case = Case::new("timed-fragment-test");
         check_fragment_spans(&mut case, &[fragment], &handed);
         assert_eq!(case.classes.contains("fragment-span"), fails);
+    }
+}
+
+/// Diagnostic branch only: what is still running when a take could not stop.
+fn diag_dump(me: u32) {
+    if let Ok(out) = Command::new("ps")
+        .args(["-axo", "pid,ppid,stat,etime,command"])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| l.contains("cap-muxer") || l.contains("crash-"))
+        {
+            eprintln!("DIAG ps {line}");
+        }
+    }
+    for pid in std::iter::once(me).chain(muxer_children(me)) {
+        if let Ok(out) = Command::new("sample").args([&pid.to_string(), "2"]).output() {
+            eprintln!(
+                "DIAG sample {pid}:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
